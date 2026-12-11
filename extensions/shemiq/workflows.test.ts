@@ -2,6 +2,9 @@
 
 import { describe, it, expect, vi } from "vitest";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ActionHandler } from "./browser.ts";
+import type { ActionKind } from "./controller.ts";
+import type { ExtUi } from "./ext-ui.ts";
 import {
   builtPromptMessage,
   dispatchLaunch,
@@ -129,7 +132,7 @@ describe("builtPromptMessage", () => {
 // JSON transport into the registered destination-session command
 // ---------------------------------------------------------------------------
 
-describe("shemiq-launch", () => {
+describe("workflow launches", () => {
   const [, row] = flattenTree([
     makeTreeNode({
       title: "Parent",
@@ -180,8 +183,114 @@ describe("shemiq-launch", () => {
       destination.api.sendUserMessage.mock.invocationCallOrder[0],
     );
     expect(destination.notify).not.toHaveBeenCalled();
+    // Legacy payload without thinkingLevel: no effort call.
+    expect(destination.api.setThinkingLevel).not.toHaveBeenCalled();
     expect(source.setModel).not.toHaveBeenCalled();
     expect(source.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it("applies model, then effort, then the task prompt", async () => {
+    const withEffort: PromptLaunch = { ...launch, thinkingLevel: "high" };
+    const destination = makeLaunchDestination(withEffort, { reasoning: true });
+    await destination.command.handler(JSON.stringify(withEffort), destination.ctx);
+
+    expect(destination.notify).not.toHaveBeenCalled();
+    expect(destination.api.setModel).toHaveBeenCalledExactlyOnceWith(destination.model);
+    expect(destination.api.setThinkingLevel).toHaveBeenCalledExactlyOnceWith("high");
+    expect(destination.api.sendUserMessage).toHaveBeenCalledExactlyOnceWith(
+      launch.message, { expandPromptTemplates: true },
+    );
+    const order = [
+      destination.api.setModel,
+      destination.api.setThinkingLevel,
+      destination.api.sendUserMessage,
+    ].map((fn) => fn.mock.invocationCallOrder[0]);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it.each([
+    ["unsupported", { thinkingLevel: "high" }, { reasoning: false }],
+    ["unknown", { thinkingLevel: "turbo" }, { reasoning: true }],
+    ["malformed", { thinkingLevel: 3 }, { reasoning: true }],
+  ])("rejects %s effort without changing the model or sending a prompt", async (_, extra, model) => {
+    const destination = makeLaunchDestination(launch, model);
+    await destination.command.handler(
+      JSON.stringify({ ...launch, ...extra }),
+      destination.ctx,
+    );
+    expect(destination.notify).toHaveBeenCalledWith(
+      expect.stringContaining("Shemiq launch failed:"), "error",
+    );
+    expect(destination.api.setModel).not.toHaveBeenCalled();
+    expect(destination.api.setThinkingLevel).not.toHaveBeenCalled();
+    expect(destination.api.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it.each(["fresh", "current"] as const)("validates %s effort before leaving the browser", async (session) => {
+    const destination = makeLaunchDestination(launch, { reasoning: false });
+    // Bypass UI filtering to verify workflow-owned enforcement.
+    const extUi = {
+      showDialog: vi.fn(async () => ({ ...launch, session, thinkingLevel: "high" })),
+    } as unknown as ExtUi;
+
+    await expect(destination.handlers.get("refine")!(
+      { kind: "refine" }, row, destination.ctx, extUi,
+    )).rejects.toThrow("is not supported");
+    expect(destination.api.setModel).not.toHaveBeenCalled();
+    expect(destination.api.setThinkingLevel).not.toHaveBeenCalled();
+    expect(destination.api.sendUserMessage).not.toHaveBeenCalled();
+    expect(destination.ctx.newSession).not.toHaveBeenCalled();
+  });
+
+  it("returns no launch and makes no session changes when the launcher is cancelled", async () => {
+    const destination = makeLaunchDestination(launch);
+    const extUi = { showDialog: vi.fn(async () => null) } as unknown as ExtUi;
+
+    const result = await destination.handlers.get("refine")!(
+      { kind: "refine" }, row, destination.ctx, extUi,
+    );
+    expect(result).toEqual({});
+    expect(destination.api.setModel).not.toHaveBeenCalled();
+    expect(destination.api.setThinkingLevel).not.toHaveBeenCalled();
+    expect(destination.api.sendUserMessage).not.toHaveBeenCalled();
+    expect(destination.ctx.newSession).not.toHaveBeenCalled();
+  });
+
+  it("rejects unsupported effort on current-session dispatch before mutation", async () => {
+    const destination = makeLaunchDestination(launch, { reasoning: false });
+    await expect(dispatchLaunch(
+      destination.api as unknown as ExtensionAPI,
+      destination.ctx,
+      { ...launch, session: "current", thinkingLevel: "high" },
+    )).rejects.toThrow("is not supported");
+    expect(destination.api.setModel).not.toHaveBeenCalled();
+    expect(destination.api.setThinkingLevel).not.toHaveBeenCalled();
+    expect(destination.api.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it.each(["model", "effort"])("does not send the prompt when %s application fails", async (failure) => {
+    const destination = makeLaunchDestination(launch, { reasoning: true });
+    if (failure === "model") {
+      destination.api.setModel.mockResolvedValue(false);
+    } else {
+      destination.api.setThinkingLevel.mockImplementation(() => {
+        throw new Error("Failed to apply effort");
+      });
+    }
+    await destination.command.handler(
+      JSON.stringify({ ...launch, thinkingLevel: "high" }), destination.ctx,
+    );
+    expect(destination.notify).toHaveBeenCalledWith(
+      expect.stringContaining(failure === "model" ? "Failed to set model" : "Failed to apply effort"),
+      "error",
+    );
+    expect(destination.api.setModel).toHaveBeenCalledExactlyOnceWith(destination.model);
+    if (failure === "model") {
+      expect(destination.api.setThinkingLevel).not.toHaveBeenCalled();
+    } else {
+      expect(destination.api.setThinkingLevel).toHaveBeenCalledExactlyOnceWith("high");
+    }
+    expect(destination.api.sendUserMessage).not.toHaveBeenCalled();
   });
 
   it.each(["{not-json", "{}"])("rejects invalid payload %s without changing the model or sending a prompt", async (args) => {
@@ -195,20 +304,28 @@ describe("shemiq-launch", () => {
   });
 });
 
-function makeLaunchDestination(launch: PromptLaunch) {
-  const model = { provider: launch.provider, id: launch.modelId };
+function makeLaunchDestination(launch: PromptLaunch, modelProps: { reasoning?: boolean } = {}) {
+  const model = { provider: launch.provider, id: launch.modelId, ...modelProps };
   const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
   const api = {
     registerCommand: (name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) => commands.set(name, command),
     getCommands: () => [{ name: launch.template }],
+    getSettings: () => ({}),
     setModel: vi.fn(async () => true),
+    setThinkingLevel: vi.fn(),
     sendUserMessage: vi.fn(),
   };
   const notify = vi.fn();
   const ctx = {
+    cwd: "/project",
+    scopedModels: [],
     modelRegistry: { getAvailable: () => [model] },
+    newSession: vi.fn(),
     ui: { notify },
   } as unknown as ExtensionCommandContext;
-  registerWorkflowHandlers(api as unknown as ExtensionAPI, () => {});
-  return { api, ctx, model, notify, command: commands.get("shemiq-launch")! };
+  const handlers = new Map<ActionKind, ActionHandler>();
+  registerWorkflowHandlers(api as unknown as ExtensionAPI, (kind, handler) => {
+    handlers.set(kind, handler);
+  });
+  return { api, ctx, model, notify, handlers, command: commands.get("shemiq-launch")! };
 }

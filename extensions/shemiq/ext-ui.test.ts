@@ -1,7 +1,7 @@
 /** Ext UI host lifecycle: switching, completion idempotency, and closure. */
 
 import { describe, expect, it, vi } from "vitest";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { ExtUiHost } from "./ext-ui.ts";
 
@@ -44,7 +44,7 @@ function makeHost(): HostFixture {
 		stop: vi.fn(),
 	} as unknown as TUI;
 	const doneResults: unknown[] = [];
-	const host = new ExtUiHost(tui, {} as Theme, (result) =>
+	const host = new ExtUiHost(tui, {} as Theme, {} as KeybindingsManager, (result) =>
 		doneResults.push(result),
 	);
 	const home = new TestDialog(["home"]);

@@ -12,6 +12,8 @@ import type { ActionKind, BrowserAction, BrowserRow } from "./controller.ts";
 import type { ActionHandler } from "./browser.ts";
 import type { ExtUi } from "./ext-ui.ts";
 import type { LaunchSettings } from "./launcher.ts";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import * as path from "node:path";
 
 // ---------------------------------------------------------------------------
@@ -71,6 +73,7 @@ function createPromptDispatcher(pi: ExtensionAPI) {
       ctx,
       extUi,
       `${actionLabel}: ${row.node.title}`,
+      pi.getSettings(),
     );
 
     if (!settings) {
@@ -80,7 +83,8 @@ function createPromptDispatcher(pi: ExtensionAPI) {
 
     // Retain pre-launch failures in the browser. No session-bound side effects.
     requireTemplate(pi, route.template);
-    await requireAvailableModel(ctx, settings);
+    const model = await requireAvailableModel(ctx, settings);
+    requireSupportedThinkingLevel(model, settings.thinkingLevel);
     return { launch: { ...route, ...settings } };
   };
 }
@@ -123,10 +127,16 @@ async function applyModelAndPrompt(
 ): Promise<void> {
   requireTemplate(pi, launch.template);
   const model = await requireAvailableModel(ctx, launch);
+  // Validate against the destination's resolved model before any mutation.
+  requireSupportedThinkingLevel(model, launch.thinkingLevel);
   if (!(await pi.setModel(model))) {
     throw new Error(
       `Failed to set model ${launch.provider}/${launch.modelId}. Check provider authentication.`,
     );
+  }
+  // An absent level preserves the pre-effort behavior: no effort call.
+  if (launch.thinkingLevel !== undefined) {
+    pi.setThinkingLevel(launch.thinkingLevel);
   }
   pi.sendUserMessage(launch.message, { expandPromptTemplates: true });
 }
@@ -141,7 +151,8 @@ function parseLaunch(args: string): PromptLaunch {
     typeof data.message !== "string" ||
     (data.session !== "fresh" && data.session !== "current") ||
     !data.template.startsWith("shemiq-") ||
-    !data.message.startsWith(`/${data.template} `)
+    !data.message.startsWith(`/${data.template} `) ||
+    (data.thinkingLevel !== undefined && typeof data.thinkingLevel !== "string")
   ) {
     throw new Error("Invalid Shemiq launch data. Open /shemiq and try again.");
   }
@@ -163,6 +174,24 @@ export async function requireAvailableModel(
     );
   }
   return model;
+}
+
+/**
+ * Reject an explicit effort the model does not support; never clamp it.
+ * An absent level is always accepted.
+ */
+export function requireSupportedThinkingLevel(
+  model: Model<Api>,
+  level: string | undefined,
+): void {
+  if (level === undefined) return;
+  const supported: string[] = getSupportedThinkingLevels(model);
+  if (!supported.includes(level)) {
+    throw new Error(
+      `Effort "${level}" is not supported by ${model.provider}/${model.id} ` +
+        `(supported: ${supported.join(", ")}).`,
+    );
+  }
 }
 
 /** Check a prompt template is loaded; throws an actionable error otherwise. */

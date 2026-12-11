@@ -41,8 +41,8 @@ export async function openBrowser(
 
   // Single non-overlay interaction: the host keeps the browser mounted
   // while dialogs (launcher, creation) come and go.
-  return ctx.ui.custom<PromptLaunch | undefined>((tui, theme, _kb, done) => {
-    const host = new ExtUiHost(tui, theme, done);
+  return ctx.ui.custom<PromptLaunch | undefined>((tui, theme, keybindings, done) => {
+    const host = new ExtUiHost(tui, theme, keybindings, done);
     const browser = new BrowserComponent(
       tui,
       theme,

@@ -4,10 +4,16 @@
  */
 
 import type {
+  ExtensionAPI,
   ExtensionCommandContext,
+  KeybindingsManager,
   Theme,
 } from "@earendil-works/pi-coding-agent";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import {
+  clampThinkingLevel,
+  getSupportedThinkingLevels,
+} from "@earendil-works/pi-ai";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import type { ExtUi } from "./ext-ui.ts";
 import {
@@ -26,7 +32,15 @@ export interface LaunchSettings {
   provider: string;
   modelId: string;
   session: "fresh" | "current";
+  /** Per-launch effort; omitted means "leave the session's effort as is". */
+  thinkingLevel?: ModelThinkingLevel;
 }
+
+/** Effective Pi settings consulted for the initial per-model effort. */
+export type EffortSettings = Pick<
+  ReturnType<ExtensionAPI["getSettings"]>,
+  "defaultThinkingLevel" | "modelThinkingLevels"
+>;
 
 /**
  * Show the launcher dialog in place of the browser.
@@ -36,6 +50,7 @@ export async function showLauncher(
   ctx: ExtensionCommandContext,
   extUi: ExtUi,
   actionLabel: string,
+  settings: EffortSettings,
 ): Promise<LaunchSettings | null> {
   const models = await getAvailableChatModels(ctx);
 
@@ -47,13 +62,15 @@ export async function showLauncher(
 
   const currentModel = ctx.model;
 
-  return extUi.showDialog((finish, tui, theme) =>
+  return extUi.showDialog((finish, tui, theme, keybindings) =>
     new LauncherComponent(
       tui,
       theme,
       actionLabel,
       models,
       currentModel,
+      settings,
+      resolveEffortKeys(keybindings),
       finish,
     ),
   );
@@ -101,6 +118,98 @@ function findCurrentModelIndex(
 }
 
 // ---------------------------------------------------------------------------
+// Effort defaults and key mappings
+// ---------------------------------------------------------------------------
+
+/** Mirrors Pi's built-in DEFAULT_THINKING_LEVEL, which is not exported. */
+const PI_DEFAULT_THINKING_LEVEL: ModelThinkingLevel = "medium";
+
+/**
+ * Initial effort for a model: per-model setting → global default → Pi's
+ * built-in default, normalized to the model's supported levels.
+ */
+export function defaultThinkingLevel(
+  model: Model<Api>,
+  settings: EffortSettings,
+): ModelThinkingLevel {
+  const configured =
+    settings.modelThinkingLevels?.[`${model.provider}/${model.id}`] ??
+    settings.defaultThinkingLevel ??
+    PI_DEFAULT_THINKING_LEVEL;
+  return clampThinkingLevel(model, configured);
+}
+
+export const EFFORT_HIGHER_ACTION = "shemiq.launcher.effortHigher";
+export const EFFORT_LOWER_ACTION = "shemiq.launcher.effortLower";
+const EFFORT_DEFAULT_KEYS: Record<string, string[]> = {
+  [EFFORT_HIGHER_ACTION]: ["alt+p"],
+  [EFFORT_LOWER_ACTION]: ["alt+n"],
+};
+
+/** Launcher-owned keys (besides tui.select.*) that win over effort actions. */
+const LAUNCHER_KEYS = ["q", "c"];
+const SELECT_ACTIONS = [
+  "tui.select.up",
+  "tui.select.down",
+  "tui.select.pageUp",
+  "tui.select.pageDown",
+  "tui.select.confirm",
+  "tui.select.cancel",
+] as const;
+
+export interface EffortKeys {
+  /** Effective keys, after removing those shadowed by higher precedence. */
+  higher: string[];
+  lower: string[];
+  /** True when the input belongs to the launcher's own (winning) keys. */
+  isReserved(data: string): boolean;
+}
+
+/**
+ * Resolve the two Shemiq launcher actions from Pi's keybindings.json
+ * (string, array, or [] to disable), with alt+p / alt+n defaults.
+ * Precedence: launcher keys and tui.select.* → effortHigher → effortLower.
+ */
+export function resolveEffortKeys(keybindings: KeybindingsManager): EffortKeys {
+  const user = keybindings.getUserBindings() as Record<
+    string,
+    string | string[] | undefined
+  >;
+  const configured = (action: string): string[] => {
+    const value = user[action];
+    if (value === undefined) return EFFORT_DEFAULT_KEYS[action];
+    return (Array.isArray(value) ? value : [value]).map((k) => k.toLowerCase());
+  };
+  const reserved = new Set([
+    ...LAUNCHER_KEYS,
+    ...SELECT_ACTIONS.flatMap((id) =>
+      keybindings.getKeys(id).map((k) => k.toLowerCase()),
+    ),
+  ]);
+  const higher = unique(configured(EFFORT_HIGHER_ACTION)).filter(
+    (k) => !reserved.has(k),
+  );
+  const lower = unique(configured(EFFORT_LOWER_ACTION)).filter(
+    (k) => !reserved.has(k) && !higher.includes(k),
+  );
+  return {
+    higher,
+    lower,
+    isReserved: (data) =>
+      LAUNCHER_KEYS.includes(data) ||
+      SELECT_ACTIONS.some((id) => keybindings.matches(data, id)),
+  };
+}
+
+function unique(keys: string[]): string[] {
+  return [...new Set(keys)];
+}
+
+function matchesAny(data: string, keys: string[]): boolean {
+  return keys.some((key) => matchesKey(data, key as Parameters<typeof matchesKey>[1]));
+}
+
+// ---------------------------------------------------------------------------
 // Launcher component
 // ---------------------------------------------------------------------------
 
@@ -113,6 +222,11 @@ class LauncherComponent implements Component {
   private selectList: SelectList;
   private useCurrentSession = false;
   private confirmed = false;
+  private settings: EffortSettings;
+  private effortKeys: EffortKeys;
+  /** Supported levels of the highlighted model, and the selected one. */
+  private levels: ModelThinkingLevel[] = [];
+  private level: ModelThinkingLevel = PI_DEFAULT_THINKING_LEVEL;
 
   constructor(
     tui: TUI,
@@ -120,8 +234,12 @@ class LauncherComponent implements Component {
     actionLabel: string,
     models: Model<Api>[],
     currentModel: Model<Api> | undefined,
+    settings: EffortSettings,
+    effortKeys: EffortKeys,
     done: (result: LaunchSettings | null) => void,
   ) {
+    this.settings = settings;
+    this.effortKeys = effortKeys;
     this.tui = tui;
     this.theme = theme;
     this.actionLabel = actionLabel;
@@ -147,7 +265,11 @@ class LauncherComponent implements Component {
 
     const initialIndex = findCurrentModelIndex(models, currentModel);
     this.selectList.setSelectedIndex(initialIndex);
+    this.resetEffort(models[initialIndex]);
 
+    // Moving to another model resets effort to that model's default.
+    this.selectList.onSelectionChange = (item) =>
+      this.resetEffort(this.findModel(item));
     this.selectList.onSelect = (item) => this.confirm(item);
     this.selectList.onCancel = () => this.cancel();
   }
@@ -155,9 +277,7 @@ class LauncherComponent implements Component {
   private confirm(item: SelectItem): void {
     if (this.confirmed) return;
     this.confirmed = true;
-    const model = this.models.find(
-      (m) => `${m.provider}:${m.id}` === item.value,
-    );
+    const model = this.findModel(item);
     if (!model) {
       this.done(null);
       return;
@@ -166,7 +286,27 @@ class LauncherComponent implements Component {
       provider: model.provider,
       modelId: model.id,
       session: this.useCurrentSession ? "current" : "fresh",
+      thinkingLevel: this.level,
     });
+  }
+
+  private findModel(item: SelectItem): Model<Api> | undefined {
+    return this.models.find((m) => `${m.provider}:${m.id}` === item.value);
+  }
+
+  private resetEffort(model: Model<Api> | undefined): void {
+    if (!model) return;
+    this.levels = getSupportedThinkingLevels(model);
+    this.level = defaultThinkingLevel(model, this.settings);
+  }
+
+  /** Cycle through supported levels, wrapping in both directions. */
+  private stepEffort(delta: 1 | -1): void {
+    if (this.levels.length <= 1) return;
+    const idx = Math.max(0, this.levels.indexOf(this.level));
+    const next = (idx + delta + this.levels.length) % this.levels.length;
+    this.level = this.levels[next];
+    this.tui.requestRender();
   }
 
   private cancel(): void {
@@ -186,6 +326,18 @@ class LauncherComponent implements Component {
       this.useCurrentSession = !this.useCurrentSession;
       this.tui.requestRender();
       return;
+    }
+
+    // Launcher keys win over user-configured effort keys.
+    if (!this.effortKeys.isReserved(data)) {
+      if (matchesAny(data, this.effortKeys.higher)) {
+        this.stepEffort(1);
+        return;
+      }
+      if (matchesAny(data, this.effortKeys.lower)) {
+        this.stepEffort(-1);
+        return;
+      }
     }
 
     // SelectList handles Enter, Esc, and navigation
@@ -228,6 +380,18 @@ class LauncherComponent implements Component {
     );
     lines.push("");
 
+    // Effort of the highlighted model: all supported levels, selected marked
+    const effortLine = [
+      t.fg("muted", "Effort:"),
+      ...this.levels.map((level) =>
+        level === this.level
+          ? t.bold(t.fg("accent", `[${level}]`))
+          : t.fg("dim", level),
+      ),
+    ].join("  ");
+    lines.push(padCenter(effortLine, innerWidth));
+    lines.push("");
+
     // Model list
     const listLines = this.selectList.render(innerWidth);
     lines.push(...listLines);
@@ -236,14 +400,29 @@ class LauncherComponent implements Component {
     // Legend
     const legend = [
       `${t.bold("↑↓")} navigate`,
+      this.effortHint(),
       `${t.bold("c")} toggle session`,
       `${t.bold("Enter")} launch`,
       `${t.bold("Esc/q")} cancel`,
-    ].join(t.fg("dim", "  │  "));
+    ]
+      .filter((entry) => entry !== undefined)
+      .join(t.fg("dim", "  │  "));
     lines.push(padCenter(legend, innerWidth));
     lines.push("");
 
     return lines;
+  }
+
+  /** Legend entry with effective keys; omitted when effort can't change. */
+  private effortHint(): string | undefined {
+    const { higher, lower } = this.effortKeys;
+    if (this.levels.length <= 1 || (higher.length === 0 && lower.length === 0)) {
+      return undefined;
+    }
+    const keys = [higher.join(","), lower.join(",")]
+      .filter((k) => k)
+      .join("/");
+    return `${this.theme.bold(keys)} effort`;
   }
 }
 

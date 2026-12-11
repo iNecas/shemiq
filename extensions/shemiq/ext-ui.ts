@@ -9,7 +9,7 @@
  * resetting its selection or scroll position.
  */
 
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
 // ---------------------------------------------------------------------------
@@ -28,6 +28,7 @@ export interface ExtUi {
       finish: (result: T) => void,
       tui: TUI,
       theme: Theme,
+      keybindings: KeybindingsManager,
     ) => Component,
   ): Promise<T | null>;
   /**
@@ -45,6 +46,7 @@ export interface ExtUi {
 export class ExtUiHost implements Component, ExtUi {
   private tui: TUI;
   private theme: Theme;
+  private keybindings: KeybindingsManager;
   private done: (value: unknown) => void;
 
   /** Persistent home screen (the browser); kept mounted across dialogs. */
@@ -55,9 +57,15 @@ export class ExtUiHost implements Component, ExtUi {
   private pendingResolves = new Set<(result: null) => void>();
   private isClosed = false;
 
-  constructor(tui: TUI, theme: Theme, done: (value: unknown) => void) {
+  constructor(
+    tui: TUI,
+    theme: Theme,
+    keybindings: KeybindingsManager,
+    done: (value: unknown) => void,
+  ) {
     this.tui = tui;
     this.theme = theme;
+    this.keybindings = keybindings;
     this.done = done;
   }
 
@@ -95,6 +103,7 @@ export class ExtUiHost implements Component, ExtUi {
       finish: (result: T) => void,
       tui: TUI,
       theme: Theme,
+      keybindings: KeybindingsManager,
     ) => Component,
   ): Promise<T | null> {
     return new Promise((resolve) => {
@@ -116,7 +125,7 @@ export class ExtUiHost implements Component, ExtUi {
       };
       this.pendingResolves.add(settle as (result: null) => void);
 
-      dialog = create(finish, this.tui, this.theme);
+      dialog = create(finish, this.tui, this.theme, this.keybindings);
       if (this.isClosed) {
         // The host closed while the component was being created.
         this.pendingResolves.delete(settle as (result: null) => void);

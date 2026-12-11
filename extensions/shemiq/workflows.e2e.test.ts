@@ -48,7 +48,7 @@ async function waitForPromptDispatched(count: number): Promise<void> {
 
 describe("Shemiq e2e workflows", () => {
 	it(
-		"launches refinement in both session modes through the launcher",
+		"launches refinement with the selected model and effort in both session modes",
 		async () => {
 			harness = await createHarness({
 				setupProject: async ({ runShemiq }) => {
@@ -63,50 +63,52 @@ describe("Shemiq e2e workflows", () => {
 			try {
 				await openBrowser("Launch feature");
 
-				// Cancelling the launcher returns to the browser.
-				await openLauncher("r");
-				expect(harness.screen()).toContain("Use current session");
-				harness.send("\x1b");
-				await harness.waitFor("launcher cancelled", () => {
-					const screen = harness.screen();
-					return (
-						!screen.includes("Select Model") &&
-						screen.includes("Shemiq Tasks")
-					);
-				});
-
-				// Fresh session: select the other model and launch.
+				// Fresh session: select the other model, raise effort, and launch.
 				const oldSession = harness.runtime.session;
 				harness.faux.setResponses([
 					fauxAssistantMessage("Refined via fresh session"),
 				]);
 				await openLauncher("r");
 				harness.send("\x1b[A"); // up: select the non-default model
+				harness.send("\x1bp"); // Alt+P: medium → high
+				await harness.waitFor("effort raised", () =>
+					harness.screen().includes("[high]"),
+				);
 				harness.send("\r");
 				await waitForPromptDispatched(1);
 
 				expect(harness.runtime.session).not.toBe(oldSession);
-				expect(harness.prompts[0].model).toBe("model-b");
+				expect(harness.prompts[0]).toMatchObject({
+					model: "model-b",
+					thinkingLevel: "high",
+				});
 				expect(harness.prompts[0].prompt).toContain(
 					"# Refine: .shemiq/tasks/launch-feature/top-level.md",
 				);
 				expect(harness.faux.state.callCount).toBe(1);
 
-				// Current session: toggle and launch without replacement.
+				// Current session: lower effort and launch without replacement.
 				const currentSession = harness.runtime.session;
 				harness.faux.appendResponses([
 					fauxAssistantMessage("Refined via current session"),
 				]);
 				await openBrowser("Launch feature");
 				await openLauncher("r");
+				harness.send("\x1bn"); // Alt+N: medium → low
 				harness.send("c");
-				await harness.waitFor("current session checked", () =>
-					harness.screen().includes("[✓] Use current session"),
-				);
+				await harness.waitFor("current session with lower effort", () => {
+					const screen = harness.screen();
+					return screen.includes("[low]") &&
+						screen.includes("[✓] Use current session");
+				});
 				harness.send("\r");
 				await waitForPromptDispatched(2);
 
 				expect(harness.runtime.session).toBe(currentSession);
+				expect(harness.prompts[1]).toMatchObject({
+					model: "model-b",
+					thinkingLevel: "low",
+				});
 				expect(harness.prompts[1].prompt).toContain("# Refine:");
 				expect(harness.faux.state.callCount).toBe(2);
 				expect(harness.networkAttempts()).toBe(0);

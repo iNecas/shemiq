@@ -52,6 +52,8 @@ export function buildShemiqBinary(): Promise<string> {
 export interface CapturedPrompt {
   prompt: string;
   model: string | undefined;
+  /** Session effort at dispatch time. */
+  thinkingLevel: string;
 }
 
 export interface E2EHarness {
@@ -152,7 +154,10 @@ export async function createHarness(
 
   const faux = fauxProvider({
     provider: "shemiq-e2e-faux",
-    models: [{ id: "model-a" }, { id: "model-b" }],
+    models: [
+      { id: "model-a", reasoning: true },
+      { id: "model-b", reasoning: true },
+    ],
   });
   const prompts: CapturedPrompt[] = [];
   const sessionStarts: unknown[] = [];
@@ -194,7 +199,11 @@ export async function createHarness(
             pi.on(
               "before_agent_start",
               (event: { prompt: string }, ctx: { model?: { id: string } }) => {
-                prompts.push({ prompt: event.prompt, model: ctx.model?.id });
+                prompts.push({
+                  prompt: event.prompt,
+                  model: ctx.model?.id,
+                  thinkingLevel: pi.getThinkingLevel(),
+                });
               },
             );
             pi.on("session_start", () => {
